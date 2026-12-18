@@ -63,6 +63,26 @@ def test_telnet_web_on_23_suppresses_only_23(monkeypatch, H):
     assert "port-23" not in got and "port-2323" in got
 
 
+def test_telnet_port_known_as_web_from_earlier_scans_suppresses(monkeypatch, H):
+    _no_probes(monkeypatch)
+    # The tablet slept through this scan's web request (no web_info), but earlier scans named 2323 a web page.
+    h = H(open_ports=json.dumps([23, 2323]))
+    out, _ = hc.check_host(h, gateway_ip="192.168.10.1", known_web={2323})
+    got = {f["id"] for f in out}
+    assert "port-2323" not in got and "port-23" in got
+
+
+def test_known_web_telnet_ports_reads_only_sure_web_answers(db):
+    import portid
+    rows = [("AA:BB:CC:DD:EE:01", 2323, "a web page, \"Fully Remote Admin\"", portid.HOW_WEB, 1),
+            ("aa:bb:cc:dd:ee:02", 2323, "Telnet login", portid.HOW_CHECK, 1),
+            ("aa:bb:cc:dd:ee:03", 2323, "a web page, \"x\"", portid.HOW_WEB, 0),
+            ("aa:bb:cc:dd:ee:04", 8080, "a web page, \"y\"", portid.HOW_WEB, 1)]
+    db.executemany("INSERT INTO open_ports_seen (mac, port, first_seen, last_seen, what, how, sure) "
+                   "VALUES (?, ?, '2026-12-01T00:00:00', '2026-12-17T00:00:00', ?, ?, ?)", rows)
+    assert hc.known_web_telnet_ports(db) == {"aa:bb:cc:dd:ee:01": {2323}}
+
+
 # ───────────────────────────── verified_service_findings ─────────────────────────────
 
 @pytest.mark.parametrize("anon,expect_id,expect_sev", [

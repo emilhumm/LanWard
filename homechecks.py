@@ -504,8 +504,27 @@ def _cert_date(value):
 
 # ------------------------------------------------------------------ per device
 
-def check_host(h, gateway_ip):
-    """Returns (findings, firmware or None)."""
+TELNET_PORTS = (23, 2323)
+
+
+def known_web_telnet_ports(conn):
+    """{mac: {port}}: Telnet ports that an earlier scan surely identified as a web page (open_ports_seen, portid.py).
+    A wall tablet that dozed through one scan's web request (4 s) left no web_info, and the port fell back to
+    "Telnet (port 2323) is open": a pushed alert between two scans that named it right (Dec 2026). The memory is
+    per MAC address and ends when the port has been closed long enough for retention.py to drop it."""
+    import portid
+    known = {}
+    rows = conn.execute(
+        "SELECT mac, port FROM open_ports_seen WHERE port IN (%s) AND sure = 1 AND how = ?"
+        % ",".join("?" * len(TELNET_PORTS)), (*TELNET_PORTS, portid.HOW_WEB))
+    for mac, port in rows:
+        known.setdefault((mac or "").lower(), set()).add(port)
+    return known
+
+
+def check_host(h, gateway_ip, known_web=frozenset()):
+    """Returns (findings, firmware or None). known_web: this device's Telnet ports that earlier scans surely
+    found to be a web page (known_web_telnet_ports)."""
     out, firmware = [], None
     ports = set(json.loads(h["open_ports"] or "[]")) if h["open_ports"] else set()
     web = json.loads(h["web_info"] or "{}") if h["web_info"] else {}
@@ -513,8 +532,8 @@ def check_host(h, gateway_ip):
     verified = verified_service_findings(h["ip"], ports)
     for port, (sev, title, detail) in RISKY_PORTS.items():
         if port in ports:
-            if port in (23, 2323) and str(port) in web:
-                continue    # answered as a web page (Fully Kiosk's remote admin on 2323), not Telnet: see below
+            if port in TELNET_PORTS and (str(port) in web or port in known_web):
+                continue    # a web page (Fully Kiosk's remote admin on 2323), now or in an earlier scan: not Telnet
             out.append(verified.get(port) or finding(f"port-{port}", sev, title, detail))
     out += smb_findings(h, ports)
 
@@ -596,12 +615,17 @@ def run(scan_id):
     gateway = common.default_gateway()
     hosts = conn.execute("SELECT * FROM hosts WHERE scan_id = ?", (scan_id,)).fetchall()
     ROUTER_UPNP.clear()
+    try:
+        known_web = known_web_telnet_ports(conn)
+    except Exception as e:                      # noqa: BLE001 - the memory only quiets a false alarm
+        log(f"    known web ports skipped: {e}")
+        known_web = {}
     results = []
     for h in hosts:
         if h["open_ports"] is None:
             results.append((h, carried_findings(conn, h, scan_id), None))
         else:
-            results.append((h, *check_host(h, gateway)))
+            results.append((h, *check_host(h, gateway, known_web.get((h["mac"] or "").lower(), frozenset()))))
     # Known-flaw (CISA) and end-of-life findings from each device's model (supportcheck.py, 2026-10-28).
     # Best-effort and gated by a setting: a failure here never costs the home-security findings above.
     if common.setting_on("SUPPORT_CHECK"):
